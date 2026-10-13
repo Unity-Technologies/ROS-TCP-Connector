@@ -6,6 +6,15 @@ using UnityEngine;
 namespace Unity.Robotics.ROSTCPConnector
 {
     /// <summary>
+    /// Non-generic entry point used by ROSConnection to route goal requests
+    /// to an action server without reflection.
+    /// </summary>
+    internal interface IActionServerRequestHandler
+    {
+        void OnGoalRequest(int srvId, byte[] payload);
+    }
+
+    /// <summary>
     /// Server-side handle for a ROS2 Action implemented in Unity.
     /// When a ROS2 action client sends a goal, the endpoint forwards it
     /// to Unity via __request/__response. Unity processes the goal,
@@ -13,7 +22,7 @@ namespace Unity.Robotics.ROSTCPConnector
     ///
     /// Requires the comoc/ROS-TCP-Endpoint fork (main-ros2 branch).
     /// </summary>
-    public class ROSActionServer<TGoal, TResult, TFeedback>
+    public class ROSActionServer<TGoal, TResult, TFeedback> : IActionServerRequestHandler
         where TGoal : Message, new()
         where TResult : Message, new()
         where TFeedback : Message, new()
@@ -72,7 +81,7 @@ namespace Unity.Robotics.ROSTCPConnector
         /// destination matches this action's name. The payload is
         /// 16-byte UUID + CDR Goal body.
         /// </summary>
-        internal void OnGoalRequest(int srvId, byte[] payload)
+        void IActionServerRequestHandler.OnGoalRequest(int srvId, byte[] payload)
         {
             if (payload == null || payload.Length < 16)
             {
@@ -83,20 +92,35 @@ namespace Unity.Robotics.ROSTCPConnector
             byte[] goalId = new byte[16];
             Array.Copy(payload, 0, goalId, 0, 16);
 
-            byte[] goalCdr = new byte[payload.Length - 16];
-            Array.Copy(payload, 16, goalCdr, 0, goalCdr.Length);
-
-            // Deserialize the Goal body.
-            var deserializer = new MessageDeserializer();
-            TGoal goal = deserializer.DeserializeMessage<TGoal>(goalCdr);
-
             var handle = new ActionServerGoalHandle<TResult, TFeedback>(
-                m_Connection, m_ActionName, goalId, srvId);
+                m_Connection, m_ActionName, goalId, srvId, RemoveGoal);
 
             string key = BytesToHex(goalId);
             m_ActiveGoals[key] = new ActiveGoal { SrvId = srvId, Handle = handle };
 
-            GoalReceived?.Invoke(goal, handle);
+            try
+            {
+                byte[] goalCdr = new byte[payload.Length - 16];
+                Array.Copy(payload, 16, goalCdr, 0, goalCdr.Length);
+
+                // Deserialize the Goal body.
+                var deserializer = new MessageDeserializer();
+                TGoal goal = deserializer.DeserializeMessage<TGoal>(goalCdr);
+
+                if (GoalReceived == null)
+                {
+                    Debug.LogError($"ROSActionServer: no GoalReceived subscriber for {m_ActionName}; returning empty result.");
+                    handle.SetResult(new TResult());
+                    return;
+                }
+
+                GoalReceived.Invoke(goal, handle);
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"ROSActionServer: exception while handling goal request for {m_ActionName}: {e}");
+                handle.SetResult(new TResult());
+            }
         }
 
         /// <summary>
@@ -124,16 +148,18 @@ namespace Unity.Robotics.ROSTCPConnector
         readonly ROSConnection m_Connection;
         readonly string m_ActionName;
         readonly int m_SrvId;
+        readonly Action<byte[]> m_OnCompleted;
 
         public byte[] GoalId { get; }
 
         internal ActionServerGoalHandle(ROSConnection connection, string actionName,
-            byte[] goalId, int srvId)
+            byte[] goalId, int srvId, Action<byte[]> onCompleted)
         {
             m_Connection = connection;
             m_ActionName = actionName;
             GoalId = goalId;
             m_SrvId = srvId;
+            m_OnCompleted = onCompleted;
         }
 
         /// <summary>
@@ -167,6 +193,7 @@ namespace Unity.Robotics.ROSTCPConnector
                 SysCommand.k_SysCommand_ServiceResponse,
                 new SysCommand_Service { srv_id = m_SrvId });
             m_Connection.QueueRawMessage(m_ActionName, result);
+            m_OnCompleted?.Invoke(GoalId);
         }
     }
 }

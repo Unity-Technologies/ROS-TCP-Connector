@@ -131,11 +131,11 @@ namespace Unity.Robotics.ROSTCPConnector
         /// </summary>
         internal void QueueRawMessage(string destination, Message message)
         {
-            m_MessageSerializer.Clear();
-            m_MessageSerializer.Write(destination);
-            m_MessageSerializer.SerializeMessageWithLength(message);
+            var messageSerializer = new MessageSerializer();
+            messageSerializer.Write(destination);
+            messageSerializer.SerializeMessageWithLength(message);
             m_OutgoingMessageQueue.Enqueue(
-                new SysCommandSender(m_MessageSerializer.GetBytesSequence()));
+                new SysCommandSender(messageSerializer.GetBytesSequence()));
         }
 
         public bool listenForTFMessages = true;
@@ -355,7 +355,7 @@ namespace Unity.Robotics.ROSTCPConnector
         // --- Action support ---
 
         // Registered action servers, keyed by action name.
-        Dictionary<string, object> m_ActionServers = new Dictionary<string, object>();
+        Dictionary<string, IActionServerRequestHandler> m_ActionServers = new Dictionary<string, IActionServerRequestHandler>();
 
         /// <summary>
         /// Create an Action client for calling a ROS2 action server.
@@ -411,13 +411,9 @@ namespace Unity.Robotics.ROSTCPConnector
         /// </summary>
         internal bool TryRouteToActionServer(int srvId, string destination, byte[] data)
         {
-            if (m_ActionServers.TryGetValue(destination, out var serverObj))
+            if (m_ActionServers.TryGetValue(destination, out var server))
             {
-                // serverObj is ROSActionServer<,,> but we stored it as object.
-                // Use reflection to call OnGoalRequest.
-                var method = serverObj.GetType().GetMethod("OnGoalRequest",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                method?.Invoke(serverObj, new object[] { srvId, data });
+                server.OnGoalRequest(srvId, data);
                 return true;
             }
             return false;

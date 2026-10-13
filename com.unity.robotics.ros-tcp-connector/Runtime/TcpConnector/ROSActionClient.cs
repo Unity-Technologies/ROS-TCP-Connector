@@ -58,11 +58,13 @@ namespace Unity.Robotics.ROSTCPConnector
             Array.Copy(responseBytes, 16, cdrResponse, 0, cdrResponse.Length);
             bool accepted = cdrResponse.Length > 4 && cdrResponse[4] != 0;
 
+            string key = BytesToHex(goalId);
             var handle = new ActionGoalHandle<TResult, TFeedback>(
-                m_Connection, m_ActionName, goalId, accepted);
+                m_Connection, m_ActionName, goalId, accepted,
+                () => m_GoalHandles.Remove(key));
 
             if (accepted)
-                m_GoalHandles[BytesToHex(goalId)] = handle;
+                m_GoalHandles[key] = handle;
 
             return handle;
         }
@@ -138,18 +140,20 @@ namespace Unity.Robotics.ROSTCPConnector
     {
         readonly ROSConnection m_Connection;
         readonly string m_ActionName;
+        readonly Action m_OnTerminal;
 
         public byte[] GoalId { get; }
         public bool Accepted { get; }
         public event Action<TFeedback> FeedbackReceived;
 
         internal ActionGoalHandle(ROSConnection connection, string actionName,
-            byte[] goalId, bool accepted)
+            byte[] goalId, bool accepted, Action onTerminal)
         {
             m_Connection = connection;
             m_ActionName = actionName;
             GoalId = goalId;
             Accepted = accepted;
+            m_OnTerminal = onTerminal;
         }
 
         public async Task<TResult> GetResult()
@@ -164,6 +168,9 @@ namespace Unity.Robotics.ROSTCPConnector
             m_Connection.QueueRawMessage(m_ActionName, request);
 
             byte[] responseBytes = (byte[])await pauser.PauseUntilResumed();
+
+            // The goal has reached a terminal state; stop routing feedback to it.
+            m_OnTerminal?.Invoke();
 
             if (responseBytes == null || responseBytes.Length == 0)
                 return default;
@@ -212,7 +219,10 @@ namespace Unity.Robotics.ROSTCPConnector
                 return false;
 
             // CDR header (4) + int8 return_code. ERROR_NONE = 0.
-            return responseBytes[4] == 0;
+            bool canceled = responseBytes[4] == 0;
+            if (canceled)
+                m_OnTerminal?.Invoke();
+            return canceled;
         }
 
         internal void InvokeFeedback(TFeedback feedback)
